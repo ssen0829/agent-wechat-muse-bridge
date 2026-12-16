@@ -196,15 +196,18 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
 
     const fileBadgeLocator = page.getByText(/^(PDF|DOCX|DOC|XLSX|PPTX|ZIP|CSV)$/);
 
-    async function captureClickedCardDownload(beforeBadgeCount, expectFile) {
+    async function captureClickedCardDownload(beforeBadgeCount, expectFile, replyText = '') {
       // Muse often renders the PDF/file card 1-3 seconds after the text bubble finishes.
-      const waitDeadline = Date.now() + (expectFile ? 5000 : 1500);
+      // In long threads, virtual scrolling can recycle older cards so count may stay equal.
+      const waitDeadline = Date.now() + (expectFile ? 6000 : 2000);
       let afterBadgeCount = await fileBadgeLocator.count().catch(() => 0);
       while (afterBadgeCount <= beforeBadgeCount && Date.now() < waitDeadline) {
         await delay(300);
         afterBadgeCount = await fileBadgeLocator.count().catch(() => 0);
       }
-      if (afterBadgeCount <= beforeBadgeCount) return [];
+      const hasNewCard = afterBadgeCount > beforeBadgeCount ||
+        (expectFile && afterBadgeCount > 0 && /来了|做好了|整理好了|发了|模拟卷|清单|PDF|DOCX|XLSX/iu.test(replyText));
+      if (!hasNewCard) return [];
       const outDir = resolve('./muse-downloads');
       await mkdir(outDir, { recursive: true });
       try {
@@ -236,7 +239,11 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
 
     async function downloadNewMedia(beforeList, afterList) {
       const seen = new Set(beforeList.map(item => item.url));
-      const fresh = afterList.filter(item => item.url && !seen.has(item.url));
+      const allFresh = afterList.filter(item => item.url && !seen.has(item.url));
+      // Only keep the latest generated image (avoid re-sending older lazy-loaded images from previous turns).
+      const freshImages = allFresh.filter(item => item.kind === 'image').slice(-1);
+      const freshFiles = allFresh.filter(item => item.kind !== 'image').slice(-2);
+      const fresh = [...freshImages, ...freshFiles];
       if (!fresh.length) return [];
       const outDir = resolve('./muse-downloads');
       await mkdir(outDir, { recursive: true });
@@ -403,7 +410,7 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
         }
         if (returnFiles && !files.some(f => f.kind === 'file')) {
           const expectFile = /pdf|word|docx|excel|xlsx|ppt|文件|文档|表格/iu.test(text);
-          const clicked = await captureClickedCardDownload(beforeBadges, expectFile);
+          const clicked = await captureClickedCardDownload(beforeBadges, expectFile, reply);
           if (clicked.length) files = [...files, ...clicked];
         }
         submitted = false;
