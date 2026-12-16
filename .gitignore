@@ -1,0 +1,11 @@
+.env
+.env.general
+node_modules/
+/muse-user-data/
+/muse-general-profiles/
+/muse-downloads/
+/group-memory/
+/tray-logs/
+/tray-logs-general/
+/group-profiles.json
+/group-profile-pending.txt
