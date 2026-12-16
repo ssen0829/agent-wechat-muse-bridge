@@ -195,18 +195,15 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
 
     const fileBadgeLocator = page.getByText(/^(PDF|DOCX|DOC|XLSX|PPTX|ZIP|CSV)$/);
 
-    async function captureClickedCardDownload(beforeBadgeCount, expectFile, replyText = '') {
+    async function captureClickedCardDownload(beforeBadgeCount, expectFile) {
       // Muse often renders the PDF/file card 1-3 seconds after the text bubble finishes.
-      // Note: in long threads, virtual scrolling can recycle older cards so count may stay equal.
       const waitDeadline = Date.now() + (expectFile ? 5000 : 1500);
       let afterBadgeCount = await fileBadgeLocator.count().catch(() => 0);
       while (afterBadgeCount <= beforeBadgeCount && Date.now() < waitDeadline) {
         await delay(300);
         afterBadgeCount = await fileBadgeLocator.count().catch(() => 0);
       }
-      const hasNewCard = afterBadgeCount > beforeBadgeCount ||
-        (expectFile && afterBadgeCount > 0 && /来了|做好了|发了|模拟卷|PDF|DOCX|XLSX/iu.test(replyText));
-      if (!hasNewCard) return [];
+      if (afterBadgeCount <= beforeBadgeCount) return [];
       const outDir = resolve('./muse-downloads');
       await mkdir(outDir, { recursive: true });
       try {
@@ -243,36 +240,55 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
       const outDir = resolve('./muse-downloads');
       await mkdir(outDir, { recursive: true });
       const saved = [];
+      const extMap = {
+        'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
+        'application/pdf': '.pdf', 'text/plain': '.txt', 'text/markdown': '.md',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+      };
       for (let i = 0; i < Math.min(fresh.length, 4); i++) {
         const item = fresh[i];
         try {
-          const data = await page.evaluate(async (url) => {
-            const res = await fetch(url);
-            if (!res.ok) return null;
-            const mime = res.headers.get('content-type')?.split(';')[0] || '';
-            const buf = new Uint8Array(await res.arrayBuffer());
-            if (!buf.length || buf.length > 25 * 1024 * 1024) return null;
-            let binary = '';
-            for (let j = 0; j < buf.length; j += 8192) {
-              binary += String.fromCharCode(...buf.subarray(j, j + 8192));
+          let buf = null;
+          let mime = '';
+          if (/^https?:\/\//i.test(item.url)) {
+            // Use Playwright context request to bypass browser CORS while preserving cookies
+            const res = await page.request.get(item.url, { timeout: 20000 });
+            if (res.ok()) {
+              mime = (res.headers()['content-type'] || '').split(';')[0].trim().toLowerCase();
+              buf = await res.body();
+            } else {
+              console.warn('[Muse] 媒体下载 HTTP 失败:', res.status(), item.url.slice(0, 120));
             }
-            return { mime, b64: btoa(binary) };
-          }, item.url);
-          if (!data) continue;
-          const extMap = {
-            'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
-            'application/pdf': '.pdf', 'text/plain': '.txt', 'text/markdown': '.md',
-            'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
-            'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
-          };
-          const ext = extMap[data.mime] || (item.kind === 'image' ? '.png' : '.bin');
+          }
+          if (!buf) {
+            const data = await page.evaluate(async (url) => {
+              const res = await fetch(url);
+              if (!res.ok) return null;
+              const ct = res.headers.get('content-type')?.split(';')[0] || '';
+              const bytes = new Uint8Array(await res.arrayBuffer());
+              if (!bytes.length || bytes.length > 25 * 1024 * 1024) return null;
+              let binary = '';
+              for (let j = 0; j < bytes.length; j += 8192) {
+                binary += String.fromCharCode(...bytes.subarray(j, j + 8192));
+              }
+              return { mime: ct, b64: btoa(binary) };
+            }, item.url);
+            if (data) {
+              mime = data.mime.toLowerCase();
+              buf = Buffer.from(data.b64, 'base64');
+            }
+          }
+          if (!buf || !buf.length || buf.length > 25 * 1024 * 1024) continue;
+          const ext = extMap[mime] || (item.kind === 'image' ? '.png' : '.bin');
           const safeBase = (item.name || `muse-${Date.now()}-${i}`).replace(/[\\/:*?"<>|\r\n]+/g, '_').slice(0, 60);
           const filename = safeBase.includes('.') ? safeBase : safeBase + ext;
           const filePath = join(outDir, `${Date.now()}-${filename}`);
-          await writeFile(filePath, Buffer.from(data.b64, 'base64'));
-          saved.push({ kind: data.mime.startsWith('image/') ? 'image' : 'file', path: filePath, name: filename, mimeType: data.mime });
-        } catch {
-          // Ignore individual media download errors.
+          await writeFile(filePath, buf);
+          console.log('[Muse] 已下载媒体:', filename, `(${buf.length} bytes, ${mime || 'unknown'})`);
+          saved.push({ kind: mime.startsWith('image/') || item.kind === 'image' ? 'image' : 'file', path: filePath, name: filename, mimeType: mime || 'image/png' });
+        } catch (err) {
+          console.warn('[Muse] 媒体下载失败:', item.url.slice(0, 120), err?.message || err);
         }
       }
       return saved;
@@ -372,10 +388,21 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
         }
         console.log('[Muse] 输入框已清空，等待本轮回复');
         const reply = await waitForReply(input, beforeTexts, text, signal, expires);
-        let files = returnFiles ? await downloadNewMedia(beforeMedia, await collectMediaUrls(input)) : [];
+        let files = [];
+        if (returnFiles) {
+          const expectImage = /画[一了张幅个]|生[成出]?图|插画|海报|配图|画好/iu.test(text + '\n' + reply);
+          const mediaDeadline = Date.now() + (expectImage ? 6000 : 2000);
+          let afterMedia = await collectMediaUrls(input);
+          const beforeUrls = new Set(beforeMedia.map(item => item.url));
+          while (!afterMedia.some(item => item.url && !beforeUrls.has(item.url)) && Date.now() < mediaDeadline) {
+            await delay(300, undefined, { signal });
+            afterMedia = await collectMediaUrls(input);
+          }
+          files = await downloadNewMedia(beforeMedia, afterMedia);
+        }
         if (returnFiles && !files.some(f => f.kind === 'file')) {
           const expectFile = /pdf|word|docx|excel|xlsx|ppt|文件|文档|表格/iu.test(text);
-          const clicked = await captureClickedCardDownload(beforeBadges, expectFile, reply);
+          const clicked = await captureClickedCardDownload(beforeBadges, expectFile);
           if (clicked.length) files = [...files, ...clicked];
         }
         submitted = false;
