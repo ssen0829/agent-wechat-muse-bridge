@@ -180,10 +180,11 @@ export async function openMuseBrowser({ sessionUrl, headless, userDataDir, timeo
           ?? document.querySelector('main, [role="main"]') ?? document.body;
         const urls = [];
         for (const img of main.querySelectorAll('img[src]')) {
-          if (img.closest('aside, nav, header, footer, button')) continue;
+          if (img.closest('aside, nav, header, footer, form')) continue;
           const rect = img.getBoundingClientRect();
           if (rect.width < 80 || rect.height < 80) continue;
-          if (img.src) urls.push({ kind: 'image', url: img.src, name: img.alt || '' });
+          const src = img.currentSrc || img.src;
+          if (src) urls.push({ kind: 'image', url: src, name: img.alt || '' });
         }
         for (const a of main.querySelectorAll('a[download], a[href^="blob:"], a[href*="/download"], a[href*="/file"], a[href*=".pdf"]')) {
           if (a.closest('aside, nav, header, footer')) continue;
