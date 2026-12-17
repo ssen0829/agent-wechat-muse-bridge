@@ -217,6 +217,11 @@ export async function run() {
   }
   await loadGroupProfiles(true);
   const alertWxid = process.env.ALERT_WXID?.trim() || '';
+  const morningBriefGroup = process.env.MORNING_BRIEF_GROUP?.trim() || '';
+  const morningBriefTime = process.env.MORNING_BRIEF_TIME?.trim() || '08:30';
+  const morningBriefPrompt = process.env.MORNING_BRIEF_PROMPT?.trim()
+    || '请用小呆呆的轻松口吻，联网整理一份今日早报发到初中同学群：包含今天日期与星期、3~5条今天值得一看的科技/社会/热搜简讯（每条一句话，精炼不啰嗦），最后附一句自然不鸡汤的早安问候。直接输出发给群里的正文，不要输出任何格式标签。';
+  let lastBriefDate = '';
   let consecutiveFailures = 0;
   let lastAlertAt = 0;
   const selfId = general ? required('WECHAT_SELF_WXID') : process.env.WECHAT_SELF_WXID?.trim() || account;
@@ -480,6 +485,16 @@ export async function run() {
     while (queue.length && !signal.aborted) {
       const job = queue.shift();
       try {
+        if (job.kind === 'morning_brief') {
+          console.log('[早报] 开始生成今日早报 ->', job.threadId);
+          const result = await answer(job.prompt, undefined, job.threadId);
+          const briefText = typeof result === 'string' ? result : result?.text;
+          if (briefText) {
+            await send(job, {}, briefText);
+            console.log('[早报] 今日早报已发送到', job.threadId);
+          }
+          continue;
+        }
         const message = await (await request('/messages/' + encodeURIComponent(job.messageId))).json();
         if (message.threadId !== job.threadId || message.id !== job.messageId) continue;
         console.log('[微信] 消息详情', JSON.stringify({
@@ -597,6 +612,18 @@ export async function run() {
   const stopWatcher = stopFile ? setInterval(() => {
     void access(stopFile).then(() => shutdown.abort(), () => {});
   }, 300) : undefined;
+  const briefTimer = (morningBriefGroup && /^\d{2}:\d{2}$/.test(morningBriefTime)) ? setInterval(() => {
+    const now = new Date();
+    const hhmm = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    if (hhmm === morningBriefTime && lastBriefDate !== today) {
+      lastBriefDate = today;
+      if (queue.length < queueLimit) {
+        queue.push({ kind: 'morning_brief', threadId: morningBriefGroup, messageId: 'brief-' + today, prompt: morningBriefPrompt });
+        worker ??= drain().finally(() => { worker = undefined; });
+      }
+    }
+  }, 30_000) : undefined;
   let reconnectMs = 1000;
   try {
     if (!general) museBrowser = await openMuseBrowser({ sessionUrl, headless, userDataDir, timeoutMs, signal });
@@ -656,6 +683,7 @@ export async function run() {
     }
   } finally {
     clearInterval(stopWatcher);
+    clearInterval(briefTimer);
     shutdown.abort();
     await worker;
     await museBrowser?.close();
